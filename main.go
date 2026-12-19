@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -111,23 +110,35 @@ func main() {
 
 	useColor = ansiOK && cfg.ColorEnabled && !*noColor
 
-	// Запускаем все проверки подряд, без пропусков
-	results := make([]Result, 0, len(cfg.Checks))
-	for _, check := range cfg.Checks {
-		results = append(results, runCheck(check, cfg.TimeoutMS))
-	}
-
-	// Рендерим весь вывод в буфер — чтобы знать точное количество строк
-	// и при необходимости растянуть окно терминала
-	var buf bytes.Buffer
-	renderOutput(&buf, results, cfg)
-
+	// Оцениваем будущее количество строк и растягиваем окно ЗАРАНЕЕ,
+	// до начала проверок — иначе первые строки будут теряться под прокруткой.
 	if cfg.Display.AutoResize && !*noResize {
-		lineCount := strings.Count(buf.String(), "\n") + 3
-		resizeTerminal(lineCount, 100)
+		resizeTerminal(estimateTotalLines(cfg), 100)
 	}
 
-	os.Stdout.Write(buf.Bytes())
+	// Проверки с выводом в реальном времени
+	results := runChecksWithProgress(cfg, ansiOK)
+
+	// Пост-вывод: путь, итог, рекомендация — как раньше
+	if cfg.Display.ShowPath {
+		fmt.Fprint(os.Stdout, nl)
+		fmt.Fprint(os.Stdout, renderPath(results, cfg))
+	}
+
+	if cfg.Display.ShowSummary {
+		fmt.Fprint(os.Stdout, nl)
+		fmt.Fprint(os.Stdout, renderSummary(results, cfg))
+	}
+
+	for _, r := range results {
+		if !r.Success {
+			if hint := strings.TrimSpace(r.Check.ErrorHint); hint != "" {
+				fmt.Fprint(os.Stdout, nl)
+				fmt.Fprint(os.Stdout, renderRecommendationBox(hint, cfg))
+			}
+			break
+		}
+	}
 
 	shouldPause := (*pauseFlag || cfg.Display.Pause) && !*noPause
 	if shouldPause {
@@ -292,37 +303,6 @@ func checkDNS(host string, timeout time.Duration) (string, error) {
 		return "не разрешается", err
 	}
 	return fmt.Sprintf("%d адрес(ов)", len(addrs)), nil
-}
-
-// ---------- Рендер ----------
-
-func renderOutput(buf *bytes.Buffer, results []Result, cfg *Config) {
-	// 1. Строки проверок
-	for i, r := range results {
-		buf.WriteString(formatCheckLine(i, len(results), r, cfg))
-		buf.WriteString(nl)
-	}
-
-	// 2. Путь (опционально)
-	if cfg.Display.ShowPath {
-		buf.WriteString(nl)
-		buf.WriteString(renderPath(results, cfg))
-	}
-
-	// 3. Итог
-	buf.WriteString(nl)
-	buf.WriteString(renderSummary(results, cfg))
-
-	// 4. Рекомендация для первого сбоя
-	for _, r := range results {
-		if !r.Success {
-			if hint := strings.TrimSpace(r.Check.ErrorHint); hint != "" {
-				buf.WriteString(nl)
-				buf.WriteString(renderRecommendationBox(hint, cfg))
-			}
-			break
-		}
-	}
 }
 
 func formatCheckLine(i, total int, r Result, cfg *Config) string {
@@ -490,4 +470,85 @@ func wrapText(text string, width int) []string {
 func waitForExit() {
 	fmt.Fprintf(os.Stdout, "%sНажмите Enter для выхода...%s", nl, nl)
 	fmt.Scanln()
+}
+
+// runChecksWithProgress выполняет проверки последовательно и печатает
+// каждую строку сразу после завершения соответствующей проверки.
+// На терминалах с ANSI показывает промежуточный индикатор "[i/N] имя ...".
+func runChecksWithProgress(cfg *Config, ansiOK bool) []Result {
+	total := len(cfg.Checks)
+	results := make([]Result, 0, total)
+
+	// Индикатор прогресса показываем только на настоящем терминале
+	// и только если поддерживается ANSI (иначе нечем перезаписывать строку).
+	showProgress := isTerminal() && ansiOK
+
+	for i, check := range cfg.Checks {
+		if showProgress {
+			progress := fmt.Sprintf("[%d/%d] %s ...",
+				i+1, total, padRight(truncate(check.Name, 24), 24))
+			fmt.Fprint(os.Stdout, progress)
+		}
+
+		r := runCheck(check, cfg.TimeoutMS)
+		results = append(results, r)
+
+		line := formatCheckLine(i, total, r, cfg)
+		if showProgress {
+			// \r        — в начало строки
+			// \033[2K   — очистить всю строку
+			fmt.Fprintf(os.Stdout, "\r\033[2K%s%s", line, nl)
+		} else {
+			fmt.Fprintf(os.Stdout, "%s%s", line, nl)
+		}
+	}
+	return results
+}
+
+// estimateTotalLines считает, сколько строк выведет программа в худшем случае
+// (с учётом самой длинной рекомендации). Используется для авто-ресайза окна
+// ДО начала проверок — иначе при прокрутке часть вывода уедет вверх и не
+// попадёт в кадр при фотографировании.
+func estimateTotalLines(cfg *Config) int {
+	lines := len(cfg.Checks) // одна строка на проверку
+
+	if cfg.Display.ShowPath {
+		lines += 2 // пустая строка + строка пути
+	}
+
+	if cfg.Display.ShowSummary {
+		lines += 3 // пустая строка + разделитель + 1–2 строки итога
+	}
+
+	// Худший случай: какой-то узел упадёт, возьмём самый длинный error_hint
+	maxHintLines := 0
+	for _, check := range cfg.Checks {
+		hint := strings.TrimSpace(check.ErrorHint)
+		if hint == "" {
+			continue
+		}
+		wrapped := wrapText(hint, 66)
+		if len(wrapped) > maxHintLines {
+			maxHintLines = len(wrapped)
+		}
+	}
+	if maxHintLines > 0 {
+		// пустая строка + рамка (4 строки: верх, заголовок, верх, низ) + контент
+		lines += 1 + 4 + maxHintLines
+	}
+
+	lines += 2 // пауза: пустая строка + приглашение «Нажмите Enter»
+	lines += 1 // запас на всякий случай
+	return lines
+}
+
+// isTerminal возвращает true, если stdout — это терминал,
+// а не файл и не pipe. На файлах и в перенаправлении прогресс-индикатор
+// использовать нельзя: \r и ANSI-очистка строки попадут в файл как мусор.
+func isTerminal() bool {
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
 }
