@@ -1,0 +1,14 @@
+# Бинарники, которые собираются локально
+netdiag
+netdiag.exe
+netdiag-linux-*
+netdiag-win7.exe
+netdiag-win10.exe
+
+# Файлы IDE
+.vscode/
+.idea/
+
+# Логи и временные файлы
+*.log
+*.tmp
